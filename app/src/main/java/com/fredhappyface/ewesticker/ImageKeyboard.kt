@@ -1,5 +1,6 @@
 package com.fredhappyface.ewesticker
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.inputmethodservice.InputMethodService
@@ -32,10 +33,15 @@ import com.elvishew.xlog.XLog
 import com.fredhappyface.ewesticker.adapter.StickerPackAdapter
 import com.fredhappyface.ewesticker.model.StickerPack
 import com.fredhappyface.ewesticker.utilities.Cache
+import com.fredhappyface.ewesticker.utilities.OnlineSearch
 import com.fredhappyface.ewesticker.utilities.StickerClickListener
 import com.fredhappyface.ewesticker.utilities.StickerSender
 import com.fredhappyface.ewesticker.utilities.Toaster
 import com.fredhappyface.ewesticker.utilities.startLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.min
@@ -150,7 +156,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		this.loadedPacks = HashMap()
 		val packs =
 			this.internalDir.listFiles { obj: File ->
-				obj.isDirectory && !obj.absolutePath.contains("__compatSticker__")
+				obj.isDirectory && !obj.name.startsWith("__") // __compatSticker__, __online__
 			}
 				?: arrayOf()
 		for (file in packs) {
@@ -368,6 +374,39 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 			searchResults.removeAllViews()
 		}
 
+		// The keyboard has no Chinese input, so Chinese keywords come from the clipboard
+		fun searchPaste(char: String) {
+			val clip = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
+			val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+			if (text.isNullOrEmpty()) {
+				toaster.toast("剪贴板是空的")
+				return
+			}
+			searchText.append(text.take(20))
+			updateSearchResults(searchStickers(searchText.text.toString()))
+		}
+
+		fun searchOnline(char: String) {
+			val query = searchText.text.toString().trim()
+			if (query.isEmpty()) return
+			toaster.toast("正在搜索：$query")
+			CoroutineScope(Dispatchers.IO).launch {
+				val files = try {
+					OnlineSearch.search(query, File(internalDir, "__online__"))
+				} catch (e: Exception) {
+					XLog.e("Online search failed", e)
+					null
+				}
+				withContext(Dispatchers.Main) {
+					when {
+						files == null -> toaster.toast("搜索失败，检查网络")
+						files.isEmpty() -> toaster.toast("没有搜到：$query")
+						else -> updateSearchResults(files)
+					}
+				}
+			}
+		}
+
 		fun addKey(
 			char: String,
 			secondaryChar: String,
@@ -418,9 +457,17 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		backspace.layoutParams.width = qwertyWidth * 2
 		row3.addView(backspace)
 
+		val paste = addKey("粘贴", "", ::searchPaste, ::searchPaste)
+		paste.layoutParams.width = qwertyWidth * 2
+		row4.addView(paste)
+
 		val spacebar = addKey(" ", " ")
-		spacebar.layoutParams.width = qwertyWidth * 7
+		spacebar.layoutParams.width = qwertyWidth * 4
 		row4.addView(spacebar)
+
+		val online = addKey("在线搜", "", ::searchOnline, ::searchOnline)
+		online.layoutParams.width = qwertyWidth * 3
+		row4.addView(online)
 
 		packContent.removeAllViewsInLayout()
 		packContent.addView(qwertyLayout)

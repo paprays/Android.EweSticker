@@ -85,6 +85,7 @@ dependencies {
 	implementation("androidx.gridlayout:gridlayout:1.0.0")
 	implementation("io.noties.markwon:core:4.6.2")
 	implementation("com.elvishew:xlog:1.11.1")
+	testImplementation("junit:junit:4.13.2")
 	androidTestImplementation("junit:junit:4.13.2")
 	androidTestImplementation("androidx.test:core:1.6.1")
 	androidTestImplementation("androidx.test.ext:junit:1.2.1")
