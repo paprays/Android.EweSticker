@@ -1,6 +1,12 @@
 package com.fredhappyface.ewesticker.utilities
 
+import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -66,31 +72,36 @@ object OnlineSearch {
 		else -> null
 	}
 
-	/** Blocking. Image addresses found on one source for [query]. */
-	fun searchUrls(source: OnlineSource, query: String): List<String> {
-		val page = source.url.replace("{q}", URLEncoder.encode(query, "UTF-8"))
-		val text = get(page, null).use { it.readBytes().toString(Charsets.UTF_8) }
-		return parseImageUrls(text, source.attr)
+	fun pageUrl(source: OnlineSource, query: String) = source.url.replace("{q}", URLEncoder.encode(query, "UTF-8"))
+
+	/** Image addresses on one source: by attribute name, or from the rendered page when the name is blank. */
+	suspend fun searchUrls(context: Context, source: OnlineSource, query: String): List<String> {
+		val page = pageUrl(source, query)
+		if (source.attr.isBlank()) return WebPageImages.fetch(context, page)
+		return withContext(Dispatchers.IO) {
+			parseImageUrls(get(page, null).use { it.readBytes().toString(Charsets.UTF_8) }, source.attr)
+		}
 	}
 
-	/** Blocking: call off the main thread. Downloads the hits of every source into [dir], in source order. */
-	fun search(query: String, sources: List<OnlineSource>, dir: File): List<File> {
-		dir.mkdirs()
-		val now = System.currentTimeMillis()
-		dir.listFiles()?.filter { now - it.lastModified() > MAX_AGE_MS }?.forEach { it.delete() }
-
-		val pool = Executors.newFixedThreadPool(6)
-		val pages = sources.map { s -> pool.submit<List<Pair<String, String>>> { searchUrls(s, query).map { it to origin(s.url) } } }
-		val results = pages.map { runCatching { it.get(20, TimeUnit.SECONDS) } }
+	/** Searches every source at once, then downloads the hits into [dir], in source order. */
+	suspend fun search(context: Context, query: String, sources: List<OnlineSource>, dir: File): List<File> = coroutineScope {
+		val results = sources.map { s ->
+			async { runCatching { searchUrls(context, s, query).map { it to origin(s.url) } } }
+		}.awaitAll()
 		if (results.isNotEmpty() && results.all { it.isFailure }) {
-			pool.shutdownNow()
 			throw IOException("All sources failed", results.first().exceptionOrNull())
 		}
 		val hits = results.flatMap { it.getOrDefault(emptyList()) }
-		val jobs = hits.map { (url, referer) -> pool.submit<File?> { download(url, referer, dir) } }
-		pool.shutdown()
-		pool.awaitTermination(30, TimeUnit.SECONDS)
-		return jobs.mapNotNull { if (it.isDone) runCatching { it.get() }.getOrNull() else null }
+		withContext(Dispatchers.IO) {
+			dir.mkdirs()
+			val now = System.currentTimeMillis()
+			dir.listFiles()?.filter { now - it.lastModified() > MAX_AGE_MS }?.forEach { it.delete() }
+			val pool = Executors.newFixedThreadPool(6)
+			val jobs = hits.map { (url, referer) -> pool.submit<File?> { download(url, referer, dir) } }
+			pool.shutdown()
+			pool.awaitTermination(30, TimeUnit.SECONDS)
+			jobs.mapNotNull { if (it.isDone) runCatching { it.get() }.getOrNull() else null }
+		}
 	}
 
 	private fun download(url: String, referer: String, dir: File): File? {
@@ -99,6 +110,7 @@ object OnlineSearch {
 		val tmp = File(dir, "$base.part")
 		try {
 			get(url, referer).use { input -> tmp.outputStream().use { input.copyTo(it) } }
+			if (tmp.length() < 1024) return null // placeholders, spacers, icons
 			val head = ByteArray(12)
 			val n = tmp.inputStream().use { it.read(head) }
 			val ext = detectExt(head.copyOf(maxOf(n, 0))) ?: return null

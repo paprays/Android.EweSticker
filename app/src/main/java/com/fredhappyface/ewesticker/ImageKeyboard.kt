@@ -400,7 +400,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 			toaster.toast("正在搜索：$query")
 			CoroutineScope(Dispatchers.IO).launch {
 				val files = try {
-					OnlineSearch.search(query, sources, File(internalDir, "__online__"))
+					OnlineSearch.search(this@ImageKeyboard, query, sources, File(internalDir, "__online__"))
 				} catch (e: Exception) {
 					XLog.e("Online search failed", e)
 					null

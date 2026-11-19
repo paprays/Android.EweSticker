@@ -368,7 +368,7 @@ class MainActivity : AppCompatActivity() {
 
 	private fun editOnlineSource(index: Int?) {
 		val sources = OnlineSearch.loadSources(backupSharedPreferences).toMutableList()
-		val old = index?.let { sources[it] } ?: OnlineSource("", "https://", "data-original")
+		val old = index?.let { sources[it] } ?: OnlineSource("", "https://", "")
 		val dp = resources.displayMetrics.density
 		val form = LinearLayout(this).apply {
 			orientation = LinearLayout.VERTICAL
@@ -381,7 +381,7 @@ class MainActivity : AppCompatActivity() {
 		}
 		val name = field("名称", old.name)
 		val url = field("搜索网址（关键词的位置写 {q}）", old.url)
-		val attr = field("图片地址所在的属性名（在网页源码里找，例如 data-original）", old.attr)
+		val attr = field("图片地址所在的属性名（可以不填：不填就用内置浏览器打开网页自动找图）", old.attr)
 		val keyword = field("测试关键词", "哈哈")
 		val status = TextView(this).also { form.addView(it) }
 		val thumbs = LinearLayout(this)
@@ -392,7 +392,7 @@ class MainActivity : AppCompatActivity() {
 			status.text = when {
 				s.name.isEmpty() -> "请填写名称"
 				!s.url.startsWith("http") || "{q}" !in s.url -> "网址要以 http 开头，并且包含 {q}"
-				!Regex("[A-Za-z0-9_:-]+").matches(s.attr) -> "属性名只能包含字母、数字、_ - :"
+				s.attr.isNotEmpty() && !Regex("[A-Za-z0-9_:-]+").matches(s.attr) -> "属性名只能包含字母、数字、_ - :"
 				else -> return s
 			}
 			return null
@@ -420,7 +420,7 @@ class MainActivity : AppCompatActivity() {
 				status.text = "正在测试…"
 				thumbs.removeAllViews()
 				lifecycleScope.launch {
-					val result = withContext(Dispatchers.IO) { runCatching { OnlineSearch.searchUrls(s, q) } }
+					val result = runCatching { OnlineSearch.searchUrls(this@MainActivity, s, q) }
 					result.onSuccess { urls ->
 						status.text = if (urls.isEmpty()) "网页能打开，但没找到图片地址。检查属性名。" else "找到 ${urls.size} 张图，下面是前 8 张："
 						val size = (72 * dp).toInt()
