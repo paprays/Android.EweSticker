@@ -45,7 +45,8 @@ android {
 	}
 
 	defaultConfig {
-		applicationId = "com.fredhappyface.ewesticker"
+		// WeChat/QQ only accept Sogou's sticker command (animated GIFs) when the default IME id contains "com.tencent.qqpinyin"
+		applicationId = "com.tencent.qqpinyin.ewesticker"
 		minSdk = 26
 		targetSdk = 35
 		versionCode = 20250217

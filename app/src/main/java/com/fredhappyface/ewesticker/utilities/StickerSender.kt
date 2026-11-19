@@ -4,6 +4,7 @@ import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Bundle
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import androidx.core.content.FileProvider
@@ -51,6 +52,7 @@ class StickerSender(
 
 	private val supportedMimes = this.currentInputEditorInfo?.contentMimeTypes ?: emptyArray()
 	private val packageName = this.currentInputEditorInfo?.packageName
+	private val authority = "${context.packageName}.inputcontent"
 
 	init {
 		XLog.i("Connecting to $packageName which supports [${supportedMimes.joinToString(", ")}]")
@@ -114,6 +116,7 @@ class StickerSender(
 	 * opening a share sheet
 	 */
 	fun sendSticker(file: File) {
+		if (packageName in TENCENT_APPS && doTencentCommit(file)) return
 		val stickerType = Utils.getMimeType(file) ?: "__unknown__"
 
 		// Try and only send as is if the app explicitly supports it
@@ -137,6 +140,23 @@ class StickerSender(
 	}
 
 	/**
+	 * WeChat and QQ ignore commitContent GIFs (sent as still images); both handle Sogou's private
+	 * command and send GIFs as animated stickers when the IME id contains "com.tencent.qqpinyin".
+	 * shortcut: performPrivateCommand returns true even if the app ignores it, so there is no fallback
+	 * once the command is delivered; revisit if a Tencent update drops the command.
+	 */
+	private fun doTencentCommit(file: File): Boolean {
+		val ic = currentInputConnection ?: return false
+		val uri = FileProvider.getUriForFile(context, authority, file)
+		context.grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+		XLog.i("Sending ${file.name} to $packageName via com.sogou.inputmethod.exp.commit")
+		return ic.performPrivateCommand(
+			"com.sogou.inputmethod.exp.commit",
+			Bundle().apply { putParcelable("EXP_PATH_URI", uri) },
+		)
+	}
+
+	/**
 	 * Called by sendSticker. Send a sticker file to a InputConnectionCompat
 	 *
 	 * @param mimeType String
@@ -148,7 +168,7 @@ class StickerSender(
 		val inputContentInfoCompat = InputContentInfoCompat(
 			FileProvider.getUriForFile(
 				context,
-				"com.fredhappyface.ewesticker.inputcontent",
+				authority,
 				file,
 			),
 			ClipDescription(file.name, arrayOf(mimeType)),
@@ -200,7 +220,7 @@ class StickerSender(
 		XLog.i("$packageName reports that is doesn't support png over its InputConnectionCompat, so open a share sheet")
 		val uri = FileProvider.getUriForFile(
 			context,
-			"com.fredhappyface.ewesticker.inputcontent",
+			authority,
 			file,
 		)
 
@@ -218,4 +238,7 @@ class StickerSender(
 		context.startActivity(chooserIntent)
 	}
 
+	private companion object {
+		val TENCENT_APPS = setOf("com.tencent.mm", "com.tencent.mobileqq")
+	}
 }
