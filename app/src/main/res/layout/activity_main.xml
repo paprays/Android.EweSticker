@@ -145,6 +145,33 @@
 
 				</LinearLayout>
 			</com.google.android.material.card.MaterialCardView>
+			<!-- Online search sources -->
+			<com.google.android.material.card.MaterialCardView style="@style/card">
+
+				<LinearLayout
+					style="@style/cardchild"
+					android:orientation="vertical">
+
+					<TextView
+						style="@style/heading"
+						android:text="在线搜索来源" />
+
+					<TextView
+						style="@style/body_text"
+						android:text="勾选的来源会在表情键盘里点“在线搜”时一起搜。点来源名字可以修改、测试或删除。" />
+
+					<LinearLayout
+						android:id="@+id/onlineSources"
+						style="@style/widthMatchHeightWrap"
+						android:orientation="vertical" />
+
+					<Button
+						style="@style/button"
+						android:onClick="addOnlineSource"
+						android:text="添加来源"
+						app:shapeAppearance="?attr/shapeAppearanceSmallComponent" />
+				</LinearLayout>
+			</com.google.android.material.card.MaterialCardView>
 			<!-- Options -->
 			<com.google.android.material.card.MaterialCardView style="@style/card">
 

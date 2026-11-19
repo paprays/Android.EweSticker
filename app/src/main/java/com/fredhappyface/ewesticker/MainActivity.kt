@@ -8,16 +8,28 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
+import android.view.Gravity
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.CompoundButton
 import android.widget.SeekBar
 import android.widget.SeekBar.OnSeekBarChangeListener
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.PreferenceManager
+import coil.load
 import com.elvishew.xlog.XLog
+import com.fredhappyface.ewesticker.utilities.OnlineSearch
+import com.fredhappyface.ewesticker.utilities.OnlineSource
 import com.fredhappyface.ewesticker.utilities.StickerImporter
 import com.fredhappyface.ewesticker.utilities.Toaster
 import com.fredhappyface.ewesticker.utilities.startLogger
@@ -85,6 +97,7 @@ class MainActivity : AppCompatActivity() {
 		toggle(findViewById(R.id.scroll), "scroll", false) {}
 		toggle(findViewById(R.id.insensitive_sort), "insensitiveSort", false) {}
 		toggle(findViewById(R.id.pngFallback), "isPngFallback", true) {}
+		refreshOnlineSources()
 
 		val versionText: TextView = findViewById(R.id.versionText)
 		var version = getString(R.string.version_text)
@@ -319,5 +332,107 @@ class MainActivity : AppCompatActivity() {
 		this.toaster.toast(
 			getString(R.string.pref_000),
 		)
+	}
+
+	fun addOnlineSource(ignoredView: View) = editOnlineSource(null)
+
+	private fun saveOnlineSources(sources: List<OnlineSource>) {
+		OnlineSearch.saveSources(backupSharedPreferences, sources)
+		refreshOnlineSources()
+	}
+
+	/** One row per source: checkbox to enable, tap the name to edit/test/delete. */
+	private fun refreshOnlineSources() {
+		val box = findViewById<LinearLayout>(R.id.onlineSources)
+		box.removeAllViews()
+		val pad = (12 * resources.displayMetrics.density).toInt()
+		OnlineSearch.loadSources(backupSharedPreferences).forEachIndexed { i, s ->
+			val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+			row.addView(CheckBox(this).apply {
+				isChecked = s.enabled
+				contentDescription = "启用 ${s.name}"
+				setOnCheckedChangeListener { _, checked ->
+					val all = OnlineSearch.loadSources(backupSharedPreferences).toMutableList()
+					all[i] = all[i].copy(enabled = checked)
+					OnlineSearch.saveSources(backupSharedPreferences, all)
+				}
+			})
+			row.addView(TextView(this).apply {
+				text = "${s.name}\n${s.url}"
+				setPadding(pad, pad, pad, pad)
+				setOnClickListener { editOnlineSource(i) }
+			}, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+			box.addView(row)
+		}
+	}
+
+	private fun editOnlineSource(index: Int?) {
+		val sources = OnlineSearch.loadSources(backupSharedPreferences).toMutableList()
+		val old = index?.let { sources[it] } ?: OnlineSource("", "https://", "data-original")
+		val dp = resources.displayMetrics.density
+		val form = LinearLayout(this).apply {
+			orientation = LinearLayout.VERTICAL
+			val p = (20 * dp).toInt()
+			setPadding(p, p / 2, p, 0)
+		}
+		fun field(label: String, value: String): EditText {
+			form.addView(TextView(this).apply { text = label })
+			return EditText(this).apply { setText(value); isSingleLine = true }.also { form.addView(it) }
+		}
+		val name = field("名称", old.name)
+		val url = field("搜索网址（关键词的位置写 {q}）", old.url)
+		val attr = field("图片地址所在的属性名（在网页源码里找，例如 data-original）", old.attr)
+		val keyword = field("测试关键词", "哈哈")
+		val status = TextView(this).also { form.addView(it) }
+		val thumbs = LinearLayout(this)
+		form.addView(HorizontalScrollView(this).apply { addView(thumbs) })
+
+		fun readForm(): OnlineSource? {
+			val s = OnlineSource(name.text.toString().trim(), url.text.toString().trim(), attr.text.toString().trim(), old.enabled)
+			status.text = when {
+				s.name.isEmpty() -> "请填写名称"
+				!s.url.startsWith("http") || "{q}" !in s.url -> "网址要以 http 开头，并且包含 {q}"
+				!Regex("[A-Za-z0-9_:-]+").matches(s.attr) -> "属性名只能包含字母、数字、_ - :"
+				else -> return s
+			}
+			return null
+		}
+
+		val dialog = AlertDialog.Builder(this)
+			.setTitle(if (index == null) "添加来源" else "修改来源")
+			.setView(ScrollView(this).apply { addView(form) })
+			.setPositiveButton("保存", null)
+			.setNeutralButton("测试", null)
+			.apply {
+				if (index != null) setNegativeButton("删除") { _, _ -> saveOnlineSources(sources.also { it.removeAt(index) }) }
+			}
+			.create()
+		dialog.setOnShowListener {
+			dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+				val s = readForm() ?: return@setOnClickListener
+				if (index == null) sources.add(s) else sources[index] = s
+				saveOnlineSources(sources)
+				dialog.dismiss()
+			}
+			dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+				val s = readForm() ?: return@setOnClickListener
+				val q = keyword.text.toString().trim().ifEmpty { "哈哈" }
+				status.text = "正在测试…"
+				thumbs.removeAllViews()
+				lifecycleScope.launch {
+					val result = withContext(Dispatchers.IO) { runCatching { OnlineSearch.searchUrls(s, q) } }
+					result.onSuccess { urls ->
+						status.text = if (urls.isEmpty()) "网页能打开，但没找到图片地址。检查属性名。" else "找到 ${urls.size} 张图，下面是前 8 张："
+						val size = (72 * dp).toInt()
+						urls.take(8).forEach { u ->
+							thumbs.addView(ImageView(this@MainActivity).apply {
+								load(u) { addHeader("Referer", OnlineSearch.origin(s.url)) }
+							}, LinearLayout.LayoutParams(size, size))
+						}
+					}.onFailure { status.text = "打开网页失败：${it.message}" }
+				}
+			}
+		}
+		dialog.show()
 	}
 }

@@ -1,6 +1,11 @@
 package com.fredhappyface.ewesticker.utilities
 
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -8,56 +13,113 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Search memes on doutula.com and download the hits into [dir] so the normal sticker path can send them.
- * shortcut: scrapes the search page HTML (`data-backup` attributes); update [parseImageUrls] if the site changes.
+ * One meme website. [url] contains `{q}` for the keyword; image addresses are read from every
+ * `attr="..."` (HTML) or `"attr":"..."` (JSON) in the response.
+ */
+data class OnlineSource(val name: String, val url: String, val attr: String, val enabled: Boolean = true)
+
+/**
+ * Search memes on user-configurable websites and download the hits so the normal sticker path can send them.
+ * shortcut: scrapes HTML/JSON by attribute name; a site that renders results with JavaScript cannot be added.
  */
 object OnlineSearch {
-	private const val MAX_RESULTS = 24
+	private const val MAX_PER_SOURCE = 24
 	private const val MAX_AGE_MS = 7L * 24 * 3600 * 1000
-	private val IMG_RE = Regex("""data-backup="(https?://[^"]+\.(?:gif|jpe?g|png|webp))"""", RegexOption.IGNORE_CASE)
+	private const val PREF_KEY = "onlineSources"
 
-	fun parseImageUrls(html: String): List<String> =
-		IMG_RE.findAll(html).map { it.groupValues[1] }.distinct().take(MAX_RESULTS).toList()
+	val DEFAULT_SOURCES = listOf(
+		OnlineSource("斗图啦", "https://www.doutula.com/search?keyword={q}", "data-backup"),
+		OnlineSource("发表情", "https://www.fabiaoqing.com/search/bqb/keyword/{q}/type/bq/page/1.html", "data-original", false),
+	)
 
-	/** File name for a URL: last path segment, lowercased (mime lookup is by extension), unsafe chars replaced. */
-	fun fileNameFor(url: String): String =
-		url.substringAfterLast('/').lowercase().replace(Regex("[^a-z0-9._-]"), "_")
+	fun loadSources(prefs: SharedPreferences): List<OnlineSource> {
+		val json = prefs.getString(PREF_KEY, null) ?: return DEFAULT_SOURCES
+		val arr = JSONArray(json)
+		return (0 until arr.length()).map { i ->
+			arr.getJSONObject(i).run {
+				OnlineSource(getString("name"), getString("url"), getString("attr"), optBoolean("enabled", true))
+			}
+		}
+	}
 
-	/** Blocking: call off the main thread. Returns the downloaded files in result order. */
-	fun search(query: String, dir: File): List<File> {
+	fun saveSources(prefs: SharedPreferences, sources: List<OnlineSource>) {
+		val arr = JSONArray()
+		sources.forEach {
+			arr.put(JSONObject().put("name", it.name).put("url", it.url).put("attr", it.attr).put("enabled", it.enabled))
+		}
+		prefs.edit().putString(PREF_KEY, arr.toString()).apply()
+	}
+
+	fun parseImageUrls(text: String, attr: String): List<String> {
+		val a = Regex.escape(attr)
+		val re = Regex("""(?:\b$a\s*=\s*["']|"$a"\s*:\s*")(https?:[^"'\s<>]+)""")
+		return re.findAll(text).map { it.groupValues[1].replace("\\/", "/") }.distinct().take(MAX_PER_SOURCE).toList()
+	}
+
+	/** Image type from the first bytes; null when the download is not an image (e.g. an error page). */
+	fun detectExt(head: ByteArray): String? = when {
+		head.size >= 4 && String(head, 0, 4, Charsets.ISO_8859_1) == "GIF8" -> "gif"
+		head.size >= 3 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte() -> "jpg"
+		head.size >= 4 && head[0] == 0x89.toByte() && String(head, 1, 3, Charsets.ISO_8859_1) == "PNG" -> "png"
+		head.size >= 12 && String(head, 0, 4, Charsets.ISO_8859_1) == "RIFF" &&
+			String(head, 8, 4, Charsets.ISO_8859_1) == "WEBP" -> "webp"
+		else -> null
+	}
+
+	/** Blocking. Image addresses found on one source for [query]. */
+	fun searchUrls(source: OnlineSource, query: String): List<String> {
+		val page = source.url.replace("{q}", URLEncoder.encode(query, "UTF-8"))
+		val text = get(page, null).use { it.readBytes().toString(Charsets.UTF_8) }
+		return parseImageUrls(text, source.attr)
+	}
+
+	/** Blocking: call off the main thread. Downloads the hits of every source into [dir], in source order. */
+	fun search(query: String, sources: List<OnlineSource>, dir: File): List<File> {
 		dir.mkdirs()
 		val now = System.currentTimeMillis()
 		dir.listFiles()?.filter { now - it.lastModified() > MAX_AGE_MS }?.forEach { it.delete() }
 
-		val html = get("https://www.doutula.com/search?keyword=" + URLEncoder.encode(query, "UTF-8"))
-			.use { it.readBytes().toString(Charsets.UTF_8) }
-		val urls = parseImageUrls(html)
 		val pool = Executors.newFixedThreadPool(6)
-		val jobs = urls.map { url ->
-			pool.submit<File?> {
-				val file = File(dir, fileNameFor(url))
-				if (!file.exists()) {
-					val tmp = File(dir, file.name + ".part")
-					try {
-						get(url).use { input -> tmp.outputStream().use { input.copyTo(it) } }
-						tmp.renameTo(file)
-					} catch (e: Exception) {
-						tmp.delete()
-					}
-				}
-				file.takeIf { it.exists() && it.length() > 0 }
-			}
+		val pages = sources.map { s -> pool.submit<List<Pair<String, String>>> { searchUrls(s, query).map { it to origin(s.url) } } }
+		val results = pages.map { runCatching { it.get(20, TimeUnit.SECONDS) } }
+		if (results.isNotEmpty() && results.all { it.isFailure }) {
+			pool.shutdownNow()
+			throw IOException("All sources failed", results.first().exceptionOrNull())
 		}
+		val hits = results.flatMap { it.getOrDefault(emptyList()) }
+		val jobs = hits.map { (url, referer) -> pool.submit<File?> { download(url, referer, dir) } }
 		pool.shutdown()
 		pool.awaitTermination(30, TimeUnit.SECONDS)
-		return jobs.mapNotNull { if (it.isDone) it.get() else null }
+		return jobs.mapNotNull { if (it.isDone) runCatching { it.get() }.getOrNull() else null }
 	}
 
-	private fun get(url: String) = (URL(url).openConnection() as HttpURLConnection).run {
+	private fun download(url: String, referer: String, dir: File): File? {
+		val base = "%08x".format(url.hashCode())
+		listOf("gif", "jpg", "png", "webp").map { File(dir, "$base.$it") }.firstOrNull { it.exists() }?.let { return it }
+		val tmp = File(dir, "$base.part")
+		try {
+			get(url, referer).use { input -> tmp.outputStream().use { input.copyTo(it) } }
+			val head = ByteArray(12)
+			val n = tmp.inputStream().use { it.read(head) }
+			val ext = detectExt(head.copyOf(maxOf(n, 0))) ?: return null
+			val file = File(dir, "$base.$ext")
+			return if (tmp.renameTo(file)) file else null
+		} catch (e: Exception) {
+			return null
+		} finally {
+			tmp.delete()
+		}
+	}
+
+	fun origin(url: String) = URL(url).let { "${it.protocol}://${it.host}/" }
+
+	private fun get(url: String, referer: String?): InputStream = (URL(url).openConnection() as HttpURLConnection).run {
 		connectTimeout = 8000
 		readTimeout = 15000
 		setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) EweSticker")
-		if (responseCode != 200) throw java.io.IOException("HTTP $responseCode for $url")
+		// image hosts often refuse hotlinking without the site's Referer
+		referer?.let { setRequestProperty("Referer", it) }
+		if (responseCode != 200) throw IOException("HTTP $responseCode for $url")
 		inputStream
 	}
 }

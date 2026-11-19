@@ -76,6 +76,8 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	private lateinit var loadedPacks: HashMap<String, StickerPack>
 	private var allStickers: List<File> = listOf()
 	private var activePack = ""
+	// Text typed with the previous IME and used as the search keyword; removed when a result is sent
+	private var typedKeyword: String? = null
 
 	//  Caches
 	private var compatCache = Cache()
@@ -230,6 +232,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	 * @param restarting
 	 */
 	override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+		this.typedKeyword = null
 		this.stickerSender = StickerSender(
 			this.baseContext,
 			this.toaster,
@@ -389,10 +392,15 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		fun searchOnline(char: String) {
 			val query = searchText.text.toString().trim()
 			if (query.isEmpty()) return
+			val sources = OnlineSearch.loadSources(backupSharedPreferences).filter { it.enabled }
+			if (sources.isEmpty()) {
+				toaster.toast("没有启用的在线来源，去表情键盘的设置里添加")
+				return
+			}
 			toaster.toast("正在搜索：$query")
 			CoroutineScope(Dispatchers.IO).launch {
 				val files = try {
-					OnlineSearch.search(query, File(internalDir, "__online__"))
+					OnlineSearch.search(query, sources, File(internalDir, "__online__"))
 				} catch (e: Exception) {
 					XLog.e("Online search failed", e)
 					null
@@ -471,6 +479,15 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 
 		packContent.removeAllViewsInLayout()
 		packContent.addView(qwertyLayout)
+
+		// Chinese keyword: type it in the chat box with the previous IME, then open search.
+		// Only a short field is taken whole, so a long draft is never used or deleted.
+		val before = currentInputConnection?.getTextBeforeCursor(21, 0)?.toString()
+		if (!before.isNullOrBlank() && before.length <= 20) {
+			this.typedKeyword = before
+			searchText.text = before.trim()
+			searchOnline("")
+		}
 	}
 
 	/**
@@ -553,6 +570,14 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	 *  @param sticker: File
 	 */
 	override fun onStickerClicked(sticker: File) {
+		val keyword = this.typedKeyword
+		if (keyword != null && sticker.parentFile?.name == "__online__") {
+			val ic = currentInputConnection
+			if (ic?.getTextBeforeCursor(keyword.length, 0)?.toString() == keyword) {
+				ic.deleteSurroundingText(keyword.length, 0)
+			}
+			this.typedKeyword = null
+		}
 		this.recentCache.add(sticker.path)
 		this.stickerSender.sendSticker(sticker)
 	}
