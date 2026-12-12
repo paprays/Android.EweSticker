@@ -59,6 +59,11 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	//  Shared Preferences
 	private lateinit var sharedPreferences: SharedPreferences
 	private lateinit var backupSharedPreferences: SharedPreferences
+
+	// sticker file name -> times sent; orders stickers within a pack and packs in the tab bar
+	// shortcut: keyed by file name so moves keep the count; same-named files in two packs share it
+	private lateinit var usage: SharedPreferences
+	private var packOrder: List<String> = listOf()
 	private var restoreOnClose = false
 	private var vertical = false
 	private var scroll = false
@@ -133,6 +138,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		Coil.setImageLoader(imageLoader)
 		//  Shared Preferences
 		this.sharedPreferences = PreferenceManager.getDefaultSharedPreferences(baseContext)
+		this.usage = this.getSharedPreferences("usage", Context.MODE_PRIVATE)
 		this.backupSharedPreferences =
 			this.getSharedPreferences("backup_prefs", Context.MODE_PRIVATE)
 
@@ -281,7 +287,8 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		if (packName == "__recentSticker__") {
 			stickers = this.recentCache.toFiles().reversedArray()
 		} else {
-			stickers = loadedPacks[packName]?.stickerList ?: return
+			// most-sent first; sortedByDescending is stable, so ties keep file-name order
+			stickers = loadedPacks[packName]?.stickerList?.sortedByDescending { uses(it) }?.toTypedArray() ?: return
 		}
 		val recyclerView = RecyclerView(this)
 		val adapter = StickerPackAdapter(
@@ -553,11 +560,12 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		recentButton.load(getDrawable(R.drawable.time))
 		recentButton.setOnClickListener { switchPackLayout(recentPackName) }
 		// Packs
-		val sortedPackNames = if (this.insensitiveSort) {
-			this.loadedPacks.keys.sortedWith(String.CASE_INSENSITIVE_ORDER)
-		} else {
-			this.loadedPacks.keys.sorted()
-		}.toTypedArray()
+		// most-used packs first (sum over the stickers they hold now), then by name
+		val byName: Comparator<String> = if (this.insensitiveSort) String.CASE_INSENSITIVE_ORDER else naturalOrder()
+		this.packOrder = this.loadedPacks.keys.sortedWith(
+			compareByDescending<String> { p -> this.loadedPacks[p]?.stickerList?.sumOf { uses(it) } ?: 0 }.then(byName),
+		)
+		val sortedPackNames = this.packOrder.toTypedArray()
 
 		for (sortedPackName in sortedPackNames) {
 			val packButton = addPackButton(sortedPackName, this.loadedPacks[sortedPackName]?.label ?: sortedPackName)
@@ -601,8 +609,13 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 			this.typedKeyword = null
 		}
 		this.recentCache.add(sticker.path)
+		if (sticker.parentFile?.name?.startsWith("__") != true) { // not online/compat temp files
+			this.usage.edit().putInt(sticker.name, uses(sticker) + 1).apply()
+		}
 		this.stickerSender.sendSticker(sticker)
 	}
+
+	private fun uses(sticker: File): Int = this.usage.getInt(sticker.name, 0)
 
 	/**
 	 * onStickerLongClicked
@@ -726,8 +739,8 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	}
 
 	internal fun switchToPreviousPack() {
-		// Get a list of sorted pack names
-		val sortedPackNames = loadedPacks.keys.sorted()
+		// same order as the tab bar
+		val sortedPackNames = this.packOrder
 		// Find the index of the current active pack
 		val currentIndex = sortedPackNames.indexOf(activePack)
 		// Calculate the index of the previous pack, considering wrap-around
@@ -737,7 +750,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	}
 
 	internal fun switchToNextPack() {
-		val sortedPackNames = loadedPacks.keys.sorted()
+		val sortedPackNames = this.packOrder
 		val currentIndex = sortedPackNames.indexOf(activePack)
 		val nextIndex = (currentIndex + 1) % sortedPackNames.size
 		val nextPack = sortedPackNames[nextIndex]
