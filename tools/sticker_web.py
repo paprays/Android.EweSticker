@@ -204,7 +204,8 @@ def reload_keyboard():
     out = adb("shell", "am", "broadcast", "-W", "-n", RECEIVER).decode()
     m = re.search(r'data="(\d+)"', out)
     if not m:
-        raise Bad("键盘重新加载失败: " + out.strip().splitlines()[-1])
+        # ColorOS (Hans) froze the app: the broadcast is queued and runs once the keyboard is opened
+        raise Bad("EweSticker 被系统冻结，同步已排队：打开一次表情键盘就会完成（改动已保存在手机上）")
     return int(m.group(1))
 
 
