@@ -42,6 +42,7 @@ class StickerImporter(
 	private var detectedStickers = 0
 	private var totalStickers = 0
 	private val tmpDir = File(context.filesDir, "stickers.tmp")
+	private var rootUri: Uri? = null
 
 	private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -66,7 +67,9 @@ class StickerImporter(
 		}
 
 		XLog.i("Walking $stickerDirPath...")
-		val leafNodes = fileWalk(DocumentFile.fromTreeUri(context, Uri.parse(stickerDirPath)))
+		val root = DocumentFile.fromTreeUri(context, Uri.parse(stickerDirPath))
+		rootUri = root?.uri
+		val leafNodes = fileWalk(root)
 		if (leafNodes.size > MAX_FILES) {
 			XLog.w("Found more than $MAX_FILES stickers, notify user")
 			toaster.setMessage(context.getString(R.string.imported_031, MAX_FILES))
@@ -124,7 +127,12 @@ class StickerImporter(
 		val name = sticker.name ?: return
 		if (name.startsWith(".")) {
 			// pack metadata is copied as-is; other dot-files (.nomedia, .trashed-*) are skipped silently
-			if (name == ".cover" || name == ".name") copyToPack(sticker, parentDir, name)
+			if (sticker.parentFile?.uri == rootUri) {
+				// pack order and per-file search text, land in stickers/.order, stickers/.tags
+				if (name == ".order" || name == ".tags") copyToPack(sticker, "", name)
+			} else if (name == ".cover" || name == ".name") {
+				copyToPack(sticker, parentDir, name)
+			}
 			return
 		}
 		val packSize = packSizes[parentDir] ?: 0
@@ -155,7 +163,7 @@ class StickerImporter(
 		try {
 			val inputStream = contentResolver.openInputStream(file.uri)
 			if (inputStream != null) {
-				val destSticker = File(tmpDir, "$pack/$name")
+				val destSticker = if (pack.isEmpty()) File(tmpDir, name) else File(tmpDir, "$pack/$name")
 				destSticker.parentFile?.mkdirs()
 
 				withContext(Dispatchers.IO) {

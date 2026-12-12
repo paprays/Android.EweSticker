@@ -18,6 +18,7 @@ class StickerPackAdapter(
 	private val listener: StickerClickListener,
 	private val gestureDetector: GestureDetector,
 	private val vibrate: Boolean,
+	private val isSelected: (File) -> Boolean = { false }, // multi-select highlight
 ) :
 
 	RecyclerView.Adapter<StickerPackViewHolder>() {
@@ -34,6 +35,8 @@ class StickerPackAdapter(
 		holder.stickerThumbnail.layoutParams.height = iconSize
 		holder.stickerThumbnail.layoutParams.width = iconSize
 		holder.stickerThumbnail.tag = stickerFile
+		val ctx = holder.stickerThumbnail.context
+		holder.stickerThumbnail.setColorFilter(ctx.getColor(if (isSelected(stickerFile)) R.color.accent_a else R.color.transparent))
 		holder.stickerThumbnail.setOnClickListener {
 			val file = it.tag as File
 			if (vibrate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {

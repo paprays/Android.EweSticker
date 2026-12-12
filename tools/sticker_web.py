@@ -4,7 +4,7 @@
     python3 tools/sticker_web.py [--port 8765]      # then open http://127.0.0.1:8765
 
 Packs are folders in /sdcard/stickers/. Per pack, `.cover` (image) and `.name` (display name)
-are read by the keyboard. Deleted stickers go to /sdcard/.sticker-trash/<pack>/.
+are read by the keyboard. Deleted stickers go to /sdcard/stickers/.trash/<pack>/. Root files: .order (pack order), .tags (search text).
 After changes the keyboard re-imports via ReloadReceiver (adb shell am broadcast).
 Uses $ANDROID_SERIAL like adb itself when several devices are connected.
 """
@@ -19,14 +19,19 @@ import shutil
 import subprocess
 import tarfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 REMOTE = "/sdcard/stickers"
-TRASH = "/sdcard/.sticker-trash"
+TRASH = f"{REMOTE}/.trash"  # same place the keyboard deletes to; dot folder, never imported
+OLD_TRASH = "/sdcard/.sticker-trash"
 RECEIVER = "com.tencent.qqpinyin.ewesticker/com.fredhappyface.ewesticker.ReloadReceiver"
-MIRROR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sticker-web" / "stickers"
+# one mirror per device, so a test emulator never overwrites the phone's mirror
+MIRROR = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sticker-web"
+          / re.sub(r"[^\w.-]", "_", os.environ.get("ANDROID_SERIAL") or "default") / "stickers")
+ROOT_FILES = (".order", ".tags")  # stickers/.order: pack order; stickers/.tags: file<TAB>search text
 MAX_PACK = 129  # StickerImporter keeps at most this many per pack
 MAGIC = {b"GIF8": ".gif", b"\x89PNG": ".png", b"\xff\xd8\xff": ".jpg", b"RIFF": ".webp"}
 
@@ -95,16 +100,52 @@ def refresh():
             shutil.rmtree(d)
     for name in remote_packs:  # keep empty packs visible
         (MIRROR / name).mkdir(exist_ok=True)
+    for name in ROOT_FILES:
+        data = adb("exec-out", f"cat {shlex.quote(f'{REMOTE}/{name}')} 2>/dev/null || true")
+        (MIRROR / name).write_bytes(data) if data else (MIRROR / name).unlink(missing_ok=True)
     return len(todo)
 
 
+def read_root(name):
+    p = MIRROR / name
+    return p.read_text(errors="replace") if p.exists() else ""
+
+
+def write_root(name, text):
+    tmp = MIRROR.parent / f"{name}.tmp"
+    tmp.write_text(text)
+    adb("push", str(tmp), f"{REMOTE}/{name}")
+    tmp.replace(MIRROR / name)
+
+
+def tags():
+    out = {}
+    for line in read_root(".tags").splitlines():
+        f, _, t = line.partition("\t")
+        if f and t.strip():
+            out[f] = t.strip()
+    return out
+
+
+def save_tags(t):
+    write_root(".tags", "".join(f"{f}\t{v}\n" for f, v in sorted(t.items()) if v))
+
+
+def order():
+    return [x.strip() for x in read_root(".order").splitlines() if x.strip()]
+
+
 def packs():
-    res = []
-    for d in sorted(p for p in MIRROR.iterdir() if p.is_dir() and not p.name.startswith(".")):
+    res, tg = [], tags()
+    names = sorted(p.name for p in MIRROR.iterdir() if p.is_dir() and not p.name.startswith("."))
+    listed = [n for n in dict.fromkeys(order()) if n in names]
+    for name in listed + [n for n in names if n not in listed]:  # same rule as StickerFiles.orderPacks
+        d = MIRROR / name
         files = sorted(f.name for f in d.iterdir() if f.is_file() and not f.name.startswith("."))
         name_file, cover = d / ".name", d / ".cover"
         label = name_file.read_text(errors="replace").strip().split("\n")[0] if name_file.exists() else ""
         res.append({"name": d.name, "label": label, "files": files, "max": MAX_PACK,
+                    "tags": {f: tg[f] for f in files if f in tg},
                     "cover": int(cover.stat().st_mtime) if cover.exists() else 0})
     return res
 
@@ -126,6 +167,10 @@ def move(items, to):
     sh(*cmds)
     for src, dst in local:
         src.replace(dst)
+    tg = tags()  # tags are keyed by file name: follow a sticker renamed to avoid a clash
+    renamed = {dst.name: tg[src.name] for src, dst in local if dst.name != src.name and src.name in tg}
+    if renamed:
+        save_tags(tg | renamed)
     return len(local)
 
 
@@ -191,6 +236,10 @@ def upload(pack, name, data):
         raise Bad(f"{name}: 不是 gif/png/jpg/webp 图片")
     if Path(name).suffix.lower() not in {ext, ".jpeg" if ext == ".jpg" else ext}:
         name = Path(name).stem + ext
+    dup = next((p for p in MIRROR.glob("*/*") if p.is_file() and not p.name.startswith(".")
+                and p.stat().st_size == len(data) and p.read_bytes() == data), None)
+    if dup:
+        raise Bad(f"{name}: 已经有了（在 {dup.parent.name}/{dup.name}）")
     (MIRROR / pack).mkdir(exist_ok=True)
     dest = unique(pack, name)
     tmp = MIRROR.parent / "upload.tmp"
@@ -198,6 +247,51 @@ def upload(pack, name, data):
     adb("push", str(tmp), f"{REMOTE}/{pack}/{dest}")
     tmp.replace(MIRROR / pack / dest)
     return dest
+
+
+def set_tag(name, text):
+    name, text = safe(name), " ".join(str(text).split())[:100]
+    tg = tags()
+    tg[name] = text
+    save_tags(tg)
+
+
+def ocr_text(path):
+    """Text printed on a sticker (first frame), via tesseract chi_sim; "" if nothing readable."""
+    png = subprocess.run(["magick", f"{path}[0]", "-resize", "300%", "-colorspace", "Gray", "png:-"],
+                         capture_output=True, timeout=60).stdout
+    out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng", "--psm", "6"],
+                         input=png, capture_output=True, timeout=60).stdout.decode(errors="replace")
+    t = re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", out)  # tesseract spaces out Chinese
+    # ponytail: keep runs of 2+ Chinese chars / 4+ letters, drops most noise; a better OCR model if tags are often wrong
+    return " ".join(dict.fromkeys(re.findall(r"[一-鿿]{2,}|[A-Za-z]{4,}", t)))
+
+
+def ocr(pack, files):
+    """OCR [files] (overwrite) or, if none given, the untagged stickers of [pack]; returns how many got text."""
+    pack, tg = safe(pack, True), tags()
+    if files:
+        todo = [safe(f) for f in files]
+    else:
+        todo = [f.name for f in (MIRROR / pack).iterdir() if f.is_file() and not f.name.startswith(".") and f.name not in tg]
+    with ThreadPoolExecutor(4) as ex:
+        found = dict(zip(todo, ex.map(lambda f: ocr_text(MIRROR / pack / f), todo)))
+    for f, t in found.items():
+        if t:
+            tg[f] = t
+    save_tags(tg)
+    return sum(1 for t in found.values() if t)
+
+
+def set_order(names):
+    names = [safe(n, True) for n in names]
+    write_root(".order", "".join(n + "\n" for n in names))
+
+
+def migrate_trash():
+    """Move the old /sdcard/.sticker-trash into stickers/.trash; rmdir only removes emptied folders."""
+    adb("shell", f'[ -d {OLD_TRASH} ] || exit 0; for d in {OLD_TRASH}/*/; do p=$(basename "$d"); '
+                 f'mkdir -p "{TRASH}/$p" && mv "$d"* "{TRASH}/$p/" 2>/dev/null; rmdir "$d"; done; rmdir {OLD_TRASH}; true')
 
 
 def reload_keyboard():
@@ -219,6 +313,9 @@ ACTIONS = {
     "delpack": lambda b: delete_pack(b["name"]),
     "refresh": lambda b: refresh(),
     "reload": lambda b: reload_keyboard(),
+    "tag": lambda b: set_tag(b["file"], b["text"]),
+    "ocr": lambda b: ocr(b["pack"], b.get("files") or []),
+    "order": lambda b: set_order(b["names"]),
 }
 
 
@@ -298,7 +395,8 @@ button:disabled{opacity:.4}
 .st{position:relative;aspect-ratio:1;background:#111;border-radius:8px;border:3px solid transparent;cursor:pointer;overflow:hidden}
 .st img{width:100%;height:100%;object-fit:contain;pointer-events:none}.st.sel{border-color:var(--acc)}
 .st .n{position:absolute;bottom:0;left:0;right:0;font-size:11px;background:#000a;padding:1px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0}
-.st:hover .n{opacity:1}
+.st:hover .n{opacity:1}.st .n.tg{opacity:1;color:#ffd866}
+#tag{width:14em}
 #status{color:var(--mut)}#status.err{color:var(--bad)}
 #hint{color:var(--mut);padding:40px;grid-column:1/-1;text-align:center}
 </style>
@@ -306,11 +404,13 @@ button:disabled{opacity:.4}
 <div id="main">
  <div id="bar">
   <b id="title"></b>显示名 <input id="label" placeholder="同文件夹名">
+  <button id="mup" title="键盘里排前一位">↑</button><button id="mdn" title="键盘里排后一位">↓</button>
   <button id="ren">改文件夹名</button><button id="delp" class="bad">删除空合集</button>
   <span class="sp"></span>
   <span id="selinfo"></span>
   <select id="to"></select><button id="mv">移动</button>
   <button id="cover">设为封面</button><button id="del" class="bad">删除</button>
+  <input id="tag" placeholder="图上的字（键盘可搜）"><button id="ocr" title="选中的重新识别；没选则识别本合集里还没文字的">识别文字</button>
   <button id="up">上传</button><input id="file" type="file" multiple accept="image/*" hidden>
   <span class="sp"></span>
   <span id="status"></span><button id="refresh" title="重新读取手机上的文件夹">刷新</button><button id="sync" class="acc">同步到键盘</button>
@@ -333,9 +433,11 @@ function render(){
   return `<div class="pk${p.name===cur?' on':''}" data-p="${esc(p.name)}">${c?`<img src="${c}">`:'<span class="ph"></span>'}<span class="t"><b>${esc(p.label||p.name)}</b><small class="${p.files.length>p.max?'full':''}">${p.label?esc(p.name)+' · ':''}${p.files.length} 张${p.files.length>p.max?'（超出上限 '+p.max+'）':''}</small></span></div>`}).join('');
  const p=pk();$('#title').textContent=p?p.name:'';$('#label').value=p?.label||'';
  $('#to').innerHTML=P.filter(q=>q.name!==cur).map(q=>`<option value="${esc(q.name)}">${esc(q.label||q.name)}</option>`).join('');
- $('#grid').innerHTML=!p?'<div id="hint">还没有合集</div>':p.files.length?p.files.map(f=>`<div class="st${sel.has(f)?' sel':''}" draggable="true" data-f="${esc(f)}"><img loading="lazy" src="${url(p.name,f)}"><span class="n">${esc(f)}</span></div>`).join(''):'<div id="hint">空合集：把图片文件拖到这里上传，或从别的合集拖表情到左侧</div>';
+ $('#grid').innerHTML=!p?'<div id="hint">还没有合集</div>':p.files.length?p.files.map(f=>`<div class="st${sel.has(f)?' sel':''}" draggable="true" data-f="${esc(f)}" title="${esc(f)}"><img loading="lazy" src="${url(p.name,f)}">${p.tags[f]?`<span class="n tg">${esc(p.tags[f])}</span>`:`<span class="n">${esc(f)}</span>`}</div>`).join(''):'<div id="hint">空合集：把图片文件拖到这里上传，或从别的合集拖表情到左侧</div>';
  const n=sel.size;$('#selinfo').textContent=n?`已选 ${n} 张`:'点选表情（Shift 连选，Ctrl+A 全选）';
  for(const b of['#mv','#del','#to'])$(b).disabled=!n;$('#cover').disabled=n!==1;$('#delp').disabled=!p||p.files.length>0;
+ $('#tag').disabled=n!==1;$('#tag').value=n===1?(p.tags[[...sel][0]]||''):'';
+ const i=P.findIndex(q=>q.name===cur);$('#mup').disabled=i<=0;$('#mdn').disabled=i<0||i>=P.length-1;
 }
 $('#packs').onclick=e=>{const d=e.target.closest('.pk');if(d){cur=d.dataset.p;sel.clear();last=null;render()}};
 $('#grid').onclick=e=>{const d=e.target.closest('.st');if(!d)return;const f=d.dataset.f,fs=pk().files;
@@ -343,8 +445,12 @@ $('#grid').onclick=e=>{const d=e.target.closest('.st');if(!d)return;const f=d.da
  else sel.has(f)?sel.delete(f):sel.add(f);last=f;render()};
 const items=()=>[...sel].map(f=>({pack:cur,file:f}));
 $('#mv').onclick=()=>act('move',{items:items(),to:$('#to').value});
-$('#del').onclick=()=>confirm(`删除 ${sel.size} 张？（会移到手机 /sdcard/.sticker-trash）`)&&act('delete',{items:items()});
+$('#del').onclick=()=>confirm(`删除 ${sel.size} 张？（会移到手机 /sdcard/stickers/.trash）`)&&act('delete',{items:items()});
 $('#cover').onclick=()=>act('cover',{pack:cur,file:[...sel][0]});
+$('#tag').onchange=e=>act('tag',{file:[...sel][0],text:e.target.value});
+$('#ocr').onclick=async()=>{status('识别中…（每张约 1 秒）');const n=await act('ocr',{pack:cur,files:[...sel]});if(n!==undefined)status(`识别出 ${n} 张的文字，请检查后可点选修改`)};
+const reorder=d=>{const names=P.map(q=>q.name),i=names.indexOf(cur),j=i+d;if(j<0||j>=names.length)return;[names[i],names[j]]=[names[j],names[i]];act('order',{names})};
+$('#mup').onclick=()=>reorder(-1);$('#mdn').onclick=()=>reorder(1);
 $('#label').onchange=e=>act('label',{pack:cur,label:e.target.value});
 $('#ren').onclick=async()=>{const to=prompt('新的文件夹名',cur);if(to&&to!==cur){await act('rename',{name:cur,to});cur=to;render()}};
 $('#delp').onclick=()=>confirm(`删除空合集 ${cur}？`)&&act('delpack',{name:cur});
@@ -379,6 +485,7 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     a = ap.parse_args()
     print("Reading", REMOTE, "from the phone…", flush=True)
+    migrate_trash()
     print(f"pulled {refresh()} files into {MIRROR}")
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     print(f"open http://127.0.0.1:{a.port}")

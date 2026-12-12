@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.RelativeLayout
@@ -41,8 +42,10 @@ import com.fredhappyface.ewesticker.utilities.Toaster
 import com.fredhappyface.ewesticker.utilities.startLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.min
@@ -64,6 +67,10 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	// shortcut: keyed by file name so moves keep the count; same-named files in two packs share it
 	private lateinit var usage: SharedPreferences
 	private var packOrder: List<String> = listOf()
+	private var orderFile: List<String> = listOf() // stickers/.order, pack order set in the web UI
+	private var tags: Map<String, String> = mapOf() // stickers/.tags, file name -> search text
+	private var selection: MutableSet<File>? = null // non-null while multi-selecting
+	private var currentAdapter: StickerPackAdapter? = null
 	private var restoreOnClose = false
 	private var vertical = false
 	private var scroll = false
@@ -221,6 +228,13 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	/** Pick up a re-import done while the keyboard was alive (app button or ReloadReceiver). */
 	override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
 		super.onStartInputView(info, restarting)
+		if (this.selection != null || this.bar != null) endSelect()
+		// tell new users about the long-press menu, the first 3 times the keyboard opens
+		val hints = this.sharedPreferences.getInt("longPressHint", 0)
+		if (hints < 3 && this.loadedPacks.isNotEmpty()) {
+			toaster.toast("长按表情：移动、多选、删除、设封面")
+			this.sharedPreferences.edit().putInt("longPressHint", hints + 1).apply()
+		}
 		if (this.sharedPreferences.getLong("importedAt", 0) != this.packsImportedAt) {
 			loadPacks()
 			createPackIcons()
@@ -274,6 +288,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	private fun switchPackLayout(packName: String) {
 		XLog.i("Switching pack to '$packName'")
 		this.activePack = packName
+		this.typedKeyword = null // left search: text in the chat box is the user's message again
 		for (packCard in this.packsList) {
 			val packButton = packCard.findViewById<ImageButton>(R.id.stickerButton)
 			if (packButton.tag == packName) {
@@ -296,8 +311,10 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 			stickers,
 			this,
 			gestureDetector,
-			this.vibrate
+			this.vibrate,
+			{ this.selection?.contains(it) == true },
 		)
+		this.currentAdapter = adapter
 		val layoutManager = GridLayoutManager(
 			this,
 			iconsPerX,
@@ -340,7 +357,11 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		searchResults.layoutParams.height = searchResultsHeight.toInt()
 
 		fun searchStickers(query: String): List<File> {
-			return this.allStickers.filter { it.name.contains(query, ignoreCase = true) }
+			// file name or the sticker's text from .tags (set in the web UI, e.g. by OCR)
+			return this.allStickers.filter {
+				it.name.contains(query, ignoreCase = true) ||
+					this.tags[it.name]?.contains(query, ignoreCase = true) == true
+			}
 		}
 
 		fun updateSearchResults(stickers: List<File>) {
@@ -494,7 +515,9 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		if (!before.isNullOrBlank() && before.length <= 20) {
 			this.typedKeyword = before
 			searchText.text = before.trim()
-			searchOnline("")
+			// own stickers first (file name / .tags text); the online key still searches the web
+			val hits = searchStickers(before.trim())
+			if (hits.isNotEmpty()) updateSearchResults(hits) else searchOnline("")
 		}
 	}
 
@@ -517,6 +540,8 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	/** Read the packs in internalDir into loadedPacks / allStickers */
 	private fun loadPacks() {
 		this.packsImportedAt = this.sharedPreferences.getLong("importedAt", 0)
+		this.orderFile = File(this.internalDir, ".order").takeIf { it.isFile }?.readLines() ?: listOf()
+		this.tags = File(this.internalDir, ".tags").takeIf { it.isFile }?.readText()?.let { StickerFiles.parseTags(it) } ?: mapOf()
 		this.loadedPacks = HashMap()
 		this.allStickers = listOf()
 		val packs =
@@ -560,11 +585,9 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		recentButton.load(getDrawable(R.drawable.time))
 		recentButton.setOnClickListener { switchPackLayout(recentPackName) }
 		// Packs
-		// most-used packs first (sum over the stickers they hold now), then by name
+		// fixed order (stickers/.order from the web UI), then by name; usage only orders stickers within a pack
 		val byName: Comparator<String> = if (this.insensitiveSort) String.CASE_INSENSITIVE_ORDER else naturalOrder()
-		this.packOrder = this.loadedPacks.keys.sortedWith(
-			compareByDescending<String> { p -> this.loadedPacks[p]?.stickerList?.sumOf { uses(it) } ?: 0 }.then(byName),
-		)
+		this.packOrder = StickerFiles.orderPacks(this.loadedPacks.keys, this.orderFile, byName)
 		val sortedPackNames = this.packOrder.toTypedArray()
 
 		for (sortedPackName in sortedPackNames) {
@@ -600,8 +623,18 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	 *  @param sticker: File
 	 */
 	override fun onStickerClicked(sticker: File) {
+		val sel = this.selection
+		if (sel != null) {
+			if (sticker.parentFile?.name?.startsWith("__") != true) { // only real pack stickers can be selected
+				if (!sel.remove(sticker)) sel.add(sticker)
+				this.currentAdapter?.notifyDataSetChanged()
+				showSelectBar()
+			}
+			return
+		}
+		// sent from search results: the keyword typed for the search should not stay in the chat box
 		val keyword = this.typedKeyword
-		if (keyword != null && sticker.parentFile?.name == "__online__") {
+		if (keyword != null) {
 			val ic = currentInputConnection
 			if (ic?.getTextBeforeCursor(keyword.length, 0)?.toString() == keyword) {
 				ic.deleteSurroundingText(keyword.length, 0)
@@ -617,6 +650,8 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 
 	private fun uses(sticker: File): Int = this.usage.getInt(sticker.name, 0)
 
+	private fun label(pack: String): String = this.loadedPacks[pack]?.label ?: pack
+
 	/**
 	 * onStickerLongClicked
 	 *
@@ -625,6 +660,10 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	 *  @param sticker: File
 	 */
 	override fun onStickerLongClicked(sticker: File) {
+		if (this.selection != null) {
+			onStickerClicked(sticker) // in multi-select a long press also just toggles
+			return
+		}
 		val fullStickerLayout =
 			layoutInflater.inflate(R.layout.sticker_preview, this.keyboardRoot, false) as
 				RelativeLayout
@@ -642,7 +681,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		fSticker.load(sticker)
 		val fText = fullStickerLayout.findViewById<TextView>(R.id.stickerInfo)
 		val stickerName = trimString(sticker.name)
-		val packName = trimString(sticker.parent?.split('/')?.last())
+		val packName = trimString(sticker.parentFile?.name?.let { label(it) })
 		fText.text = getString(R.string.sticker_pack_info, stickerName, packName)
 
 		// Tap to exit popup
@@ -654,85 +693,226 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 
 	private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-	/** Buttons under the enlarged sticker: delete / move to pack, or save an online result to a pack. */
+	private fun actionButton(row: LinearLayout, text: String, onClick: (TextView) -> Unit): TextView {
+		val b = TextView(this).apply {
+			this.text = text
+			textSize = 16f
+			setTextColor(getColor(R.color.fg))
+			setBackgroundResource(R.drawable.qwerty_key)
+			setPadding(dp(16), dp(8), dp(16), dp(8))
+			setOnClickListener { onClick(this) }
+		}
+		row.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+		return b
+	}
+
+	private fun actionLabel(row: LinearLayout, text: String) {
+		row.addView(TextView(this).apply {
+			this.text = text
+			textSize = 14f
+			setTextColor(getColor(R.color.fg))
+			setPadding(dp(4), dp(8), dp(12), dp(8))
+		})
+	}
+
+	/** Short text before the cursor (a name typed for a new pack / display name), or null. */
+	private fun typedName(): String? =
+		currentInputConnection?.getTextBeforeCursor(21, 0)?.toString()?.takeIf { it.isNotBlank() && it.length <= 20 }
+
+	private fun eraseTyped(typed: String) {
+		val ic = currentInputConnection ?: return
+		if (ic.getTextBeforeCursor(typed.length, 0)?.toString() == typed) ic.deleteSurroundingText(typed.length, 0)
+	}
+
+	/** Short single-line clipboard text, offered as a new pack name when nothing is typed. */
+	private fun clipName(): String? {
+		val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+		val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+		return t?.takeIf { it.isNotEmpty() && it.length <= 20 && '\n' !in it }
+	}
+
+	/** Pack buttons for move/save: a new pack from the typed or copied text, the packs, 收藏, the last search. */
+	private fun packChoices(row: LinearLayout, exclude: String?, onPick: (String) -> Unit) {
+		row.removeAllViews()
+		val typed = typedName()
+		val typedPack = typed?.let { StickerFiles.packName(it) }
+		val clipPack = if (typedPack == null) clipName()?.let { StickerFiles.packName(it) } else null
+		val packs = (listOfNotNull(typedPack, clipPack) + this.packOrder + "收藏" + listOfNotNull(StickerFiles.packName(lastQuery)))
+			.distinct().filter { p -> p != exclude }
+		for (p in packs) {
+			actionButton(row, if (p in this.loadedPacks) label(p) else "新建：$p") {
+				onPick(p)
+				// the name was only typed to create the pack; don't leave it in the chat box
+				if (p == typedPack) typed?.let { eraseTyped(it) }
+			}
+		}
+		if (typedPack == null && clipPack == null) {
+			actionButton(row, "新建…") { toaster.toast("在输入框打上合集名（或复制一个名字），再点一次") }
+		}
+	}
+
+	/** Buttons under the enlarged sticker. */
 	private fun stickerActions(sticker: File, preview: View, row: LinearLayout) {
 		val online = sticker.parentFile?.name == "__online__"
+		val pack = sticker.parentFile?.name ?: return
 		val close = { this.keyboardRoot.removeView(preview) }
-		fun button(text: String, onClick: (TextView) -> Unit) {
-			val b = TextView(this).apply {
-				this.text = text
-				textSize = 16f
-				setTextColor(getColor(R.color.fg))
-				setBackgroundResource(R.drawable.qwerty_key)
-				setPadding(dp(16), dp(8), dp(16), dp(8))
-				setOnClickListener { onClick(this) }
-			}
-			row.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(8) })
+		if (online) {
+			actionButton(row, "保存到…") { packChoices(row, null) { p -> close(); putStickers(listOf(sticker), p, move = false) } }
+			return
 		}
-		if (!online) {
-			// two taps: the source file is deleted as well
-			button("删除") {
-				if (it.tag == null) {
-					it.tag = true
-					it.text = "再点一次删除"
-				} else {
-					close()
-					deleteSticker(sticker)
-				}
-			}
+		actionButton(row, "移到…") { packChoices(row, pack) { p -> close(); putStickers(listOf(sticker), p, move = true) } }
+		actionButton(row, "多选") {
+			close()
+			this.selection = mutableSetOf(sticker)
+			this.currentAdapter?.notifyDataSetChanged()
+			showSelectBar()
 		}
-		button(if (online) "保存到…" else "移到…") {
-			row.removeAllViews()
-			val current = sticker.parentFile?.name
-			// New collection name: typed in the chat box beforehand (same short-field rule as search)
-			val ic = currentInputConnection
-			val typed = ic?.getTextBeforeCursor(21, 0)?.toString()?.takeIf { it.isNotBlank() && it.length <= 20 }
-			val typedPack = typed?.let { StickerFiles.packName(it) }
-			val packs = (listOfNotNull(typedPack) + this.loadedPacks.keys.sorted() + "收藏" + listOfNotNull(StickerFiles.packName(lastQuery)))
-				.distinct().filter { p -> p != current }
-			for (p in packs) {
-				button(this.loadedPacks[p]?.label ?: "新建：$p") {
-					close()
-					putSticker(sticker, p, move = !online)
-					// the name was only typed to create the collection; don't leave it in the chat box
-					if (p == typedPack && ic?.getTextBeforeCursor(typed.length, 0)?.toString() == typed) {
-						ic.deleteSurroundingText(typed.length, 0)
-					}
-				}
-			}
-			if (typedPack == null) {
-				button("新建…") { toaster.toast("先在输入框打上合集名，再长按表情点“移到…”") }
-			}
+		actionButton(row, "删除") { close(); deleteStickers(listOf(sticker)) } // undo is offered afterwards
+		actionButton(row, "设为封面") { close(); setCover(sticker) }
+		typedName()?.let { typed ->
+			actionButton(row, "合集改名：$typed") { close(); renamePack(pack, typed) }
 		}
 	}
 
-	private fun putSticker(sticker: File, pack: String, move: Boolean) {
-		val oldPack = sticker.parentFile?.name ?: return
-		val dest = StickerFiles.putInPack(sticker, this.internalDir, pack, move)
-		if (move) this.recentCache.remove(sticker.path)
+	// ---- bottom bar (multi-select, undo) ----
+
+	private var bar: View? = null
+
+	private fun showBar(fill: (LinearLayout) -> Unit): View {
+		hideBar()
+		val row = LinearLayout(this).apply {
+			orientation = LinearLayout.HORIZONTAL
+			setPadding(dp(8), dp(6), dp(8), dp(6))
+		}
+		val scroll = HorizontalScrollView(this).apply {
+			setBackgroundColor(getColor(R.color.bg))
+			elevation = dp(8).toFloat()
+			isHorizontalScrollBarEnabled = false
+			addView(row)
+		}
+		fill(row)
+		// aligned to the sticker area, not the parent: the keyboard root wraps its content
+		val lp = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+		lp.addRule(RelativeLayout.ALIGN_BOTTOM, R.id.packContent)
+		this.keyboardRoot.addView(scroll, lp)
+		this.bar = scroll
+		return scroll
+	}
+
+	private fun hideBar() {
+		this.bar?.let { this.keyboardRoot.removeView(it) }
+		this.bar = null
+	}
+
+	private fun showSelectBar() {
+		val sel = this.selection ?: return
+		showBar { row ->
+			actionLabel(row, "已选 ${sel.size} 张")
+			actionButton(row, "移到…") {
+				if (sel.isEmpty()) return@actionButton
+				packChoices(row, null) { p -> val files = sel.toList(); endSelect(); putStickers(files, p, move = true) }
+				actionButton(row, "返回") { showSelectBar() }
+			}
+			actionButton(row, "删除") { if (sel.isNotEmpty()) { val files = sel.toList(); endSelect(); deleteStickers(files) } }
+			actionButton(row, "全选本页") {
+				this.loadedPacks[activePack]?.stickerList?.let { sel.addAll(it) }
+				this.currentAdapter?.notifyDataSetChanged()
+				showSelectBar()
+			}
+			actionButton(row, "完成") { endSelect() }
+		}
+	}
+
+	private fun endSelect() {
+		this.selection = null
+		hideBar()
+		this.currentAdapter?.notifyDataSetChanged()
+	}
+
+	// ---- changes (keyboard copy at once, source folder in order on sourceQueue) ----
+
+	private fun putStickers(stickers: List<File>, pack: String, move: Boolean) {
+		val done = mutableListOf<Pair<File, File>>() // old -> new
+		var dup: File? = null
+		for (s in stickers) {
+			if (s.parentFile?.name == pack) continue // already there; moving onto itself would delete the source
+			if (!move) {
+				val d = StickerFiles.findDuplicate(s, this.allStickers)
+				if (d != null) { dup = d; continue }
+			}
+			done += s to StickerFiles.putInPack(s, this.internalDir, pack, move)
+			if (move) this.recentCache.remove(s.path)
+		}
+		if (done.isEmpty()) {
+			dup?.parentFile?.name?.let { toaster.toast("已经有了：在「${label(it)}」里") }
+			return
+		}
 		loadPacks()
 		createPackIcons(switch = move) // saving from search keeps the results on screen
-		toaster.toast(if (move) "已移到：$pack" else "已保存到：$pack")
-		syncSource {
-			StickerFiles.sourceAdd(this, it, pack, dest) &&
-				(!move || StickerFiles.sourceDelete(this, it, oldPack, sticker.name))
+		val n = if (done.size > 1) " ${done.size} 张" else ""
+		toaster.toast((if (move) "已移到「${label(pack)}」" else "已保存到「${label(pack)}」") + n + (if (dup != null) "（有重复的已跳过）" else ""))
+		syncSource { tree ->
+			done.all { (old, new) ->
+				StickerFiles.sourceAdd(this, tree, pack, new) &&
+					(!move || StickerFiles.sourceDelete(this, tree, old.parentFile!!.name, old.name))
+			}
 		}
 	}
 
-	private fun deleteSticker(sticker: File) {
-		val pack = sticker.parentFile?.name ?: return
-		StickerFiles.delete(sticker)
-		this.recentCache.remove(sticker.path)
+	/** Delete to <source>/.trash/<pack>/ and offer undo; internal copies are kept in filesDir/trash for it. */
+	private fun deleteStickers(stickers: List<File>) {
+		val trash = File(filesDir, "trash").apply { deleteRecursively() } // only the last delete can be undone
+		val items = stickers.mapNotNull { s ->
+			val pack = s.parentFile?.name ?: return@mapNotNull null
+			val kept = s.copyTo(File(trash, "$pack/${s.name}"), overwrite = true)
+			StickerFiles.delete(s)
+			this.recentCache.remove(s.path)
+			Triple(pack, s, kept)
+		}
 		loadPacks()
 		createPackIcons()
-		toaster.toast("已删除")
-		syncSource { StickerFiles.sourceDelete(this, it, pack, sticker.name) }
+		syncSource { tree -> items.all { (pack, s, kept) -> StickerFiles.sourceMove(this, tree, pack, "${StickerFiles.TRASH}/$pack", kept, s.name) } }
+		val shown = showBar { row ->
+			actionLabel(row, "已删除 ${items.size} 张")
+			actionButton(row, "撤销") { hideBar(); undoDelete(items) }
+		}
+		shown.postDelayed({ if (this.bar === shown) hideBar() }, 10000)
 	}
+
+	private fun undoDelete(items: List<Triple<String, File, File>>) {
+		for ((_, s, kept) in items) kept.copyTo(s, overwrite = true)
+		loadPacks()
+		createPackIcons()
+		toaster.toast("已恢复 ${items.size} 张")
+		syncSource { tree -> items.all { (pack, s, kept) -> StickerFiles.sourceMove(this, tree, "${StickerFiles.TRASH}/$pack", pack, kept, s.name) } }
+	}
+
+	private fun setCover(sticker: File) {
+		val pack = sticker.parentFile?.name ?: return
+		sticker.copyTo(File(sticker.parentFile, ".cover"), overwrite = true)
+		loadPacks()
+		createPackIcons()
+		toaster.toast("已设为「${label(pack)}」的封面")
+		syncSource { StickerFiles.sourceAdd(this, it, pack, sticker, ".cover") }
+	}
+
+	private fun renamePack(pack: String, typed: String) {
+		val name = typed.trim().replace('\n', ' ')
+		val f = File(File(this.internalDir, pack), ".name").apply { writeText(name) }
+		eraseTyped(typed)
+		loadPacks()
+		createPackIcons()
+		toaster.toast("合集显示名改为「$name」")
+		syncSource { StickerFiles.sourceAdd(this, it, pack, f, ".name") }
+	}
+
+	// one thread, so a delete and its undo reach the source folder in order
+	private val sourceQueue = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
 
 	/** Apply the same change to the folder chosen in the app, so a later re-import keeps it. */
 	private fun syncSource(op: (String) -> Boolean) {
 		val tree = this.sharedPreferences.getString("stickerDirPath", null)
-		CoroutineScope(Dispatchers.IO).launch {
+		CoroutineScope(sourceQueue).launch {
 			val ok = tree != null && op(tree)
 			if (!ok) withContext(Dispatchers.Main) { toaster.toast("只改了键盘里的副本，原文件夹没有同步") }
 		}

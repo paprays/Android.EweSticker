@@ -34,6 +34,19 @@
 				<action android:name="android.view.InputMethod" />
 			</intent-filter>
 		</service>
+		<activity
+			android:name="com.fredhappyface.ewesticker.ShareActivity"
+			android:excludeFromRecents="true"
+			android:exported="true"
+			android:label="存为表情"
+			android:theme="@style/Theme.Material3.DayNight.Dialog">
+			<intent-filter>
+				<action android:name="android.intent.action.SEND" />
+				<action android:name="android.intent.action.SEND_MULTIPLE" />
+				<category android:name="android.intent.category.DEFAULT" />
+				<data android:mimeType="image/*" />
+			</intent-filter>
+		</activity>
 		<receiver
 			android:name="com.fredhappyface.ewesticker.ReloadReceiver"
 			android:exported="true"
