@@ -23,9 +23,24 @@
 		android:cropToPadding="true"
 		android:scaleType="fitCenter" />
 
+	<HorizontalScrollView
+		android:id="@+id/previewActionsScroll"
+		android:layout_width="wrap_content"
+		android:layout_height="wrap_content"
+		android:layout_below="@id/stickerButton"
+		android:layout_centerHorizontal="true"
+		android:scrollbars="none">
+
+		<LinearLayout
+			android:id="@+id/previewActions"
+			android:layout_width="wrap_content"
+			android:layout_height="wrap_content"
+			android:orientation="horizontal" />
+	</HorizontalScrollView>
+
 	<TextView
 		style="@style/body_text"
-		android:layout_below="@id/stickerButton"
+		android:layout_below="@id/previewActionsScroll"
 		android:layout_centerHorizontal="true"
 		android:text="@string/close_sticker_preview" />
 

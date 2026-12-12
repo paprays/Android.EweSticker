@@ -28,6 +28,10 @@ class Cache(private val capacity: Int = 30) {
 		return null
 	}
 
+	fun remove(elem: String) {
+		data.remove(elem)
+	}
+
 	/**
 	 * convert this to a string to write to shared-pref
 	 *
