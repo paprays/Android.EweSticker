@@ -34,6 +34,10 @@
 				<action android:name="android.view.InputMethod" />
 			</intent-filter>
 		</service>
+		<receiver
+			android:name="com.fredhappyface.ewesticker.ReloadReceiver"
+			android:exported="true"
+			android:permission="android.permission.DUMP" />
 		<provider
 			android:name="androidx.core.content.FileProvider"
 			android:authorities="${applicationId}.inputcontent"

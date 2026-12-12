@@ -4,11 +4,19 @@ import java.io.File
 
 /** Helper class to provide pack-related information A "Pack" is informally represented as a File */
 class StickerPack(packDir: File) {
+	// dot-files are pack metadata (.cover, .name), not stickers
 	private val stickers: Array<File>? =
-		packDir.listFiles { obj: File -> obj.isFile }?.sortedArray()
+		packDir.listFiles { obj: File -> obj.isFile && !obj.name.startsWith(".") }?.sortedArray()
 
 	/** Get the pack name (name of the pack directory) */
 	internal val name: String = packDir.name
+
+	/** Display name: first line of .name if present, else the directory name */
+	val label: String =
+		File(packDir, ".name").takeIf { it.isFile }?.readText()?.lineSequence()?.firstOrNull()?.trim()
+			?.ifEmpty { null } ?: name
+
+	private val cover: File? = File(packDir, ".cover").takeIf { it.isFile }
 
 	/**
 	 * Note: When MainActivity copies files over, it filters out all non-supported files (i.e. any
@@ -20,12 +28,7 @@ class StickerPack(packDir: File) {
 	val stickerList: Array<File>
 		get() = this.stickers ?: arrayOf()
 
-	/**
-	 * Provides a sticker to use as the pack-nav container thumbnail. Currently just takes the first
-	 * element, but could theoretically include any selection logic.
-	 *
-	 * @return File that should be used for thumbnail
-	 */
+	/** Pack-nav thumbnail: the chosen .cover, else the first sticker */
 	val thumbSticker: File
-		get() = this.stickers!![0]
+		get() = this.cover ?: this.stickers!![0]
 }

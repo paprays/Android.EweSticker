@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pack tab: cover image with the pack name underneath -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+	android:layout_width="wrap_content"
+	android:layout_height="wrap_content"
+	android:gravity="center_horizontal"
+	android:orientation="vertical"
+	android:padding="@dimen/sticker_padding">
+
+	<ImageButton
+		android:id="@+id/stickerButton"
+		android:layout_width="@dimen/pack_dimens"
+		android:layout_height="@dimen/pack_dimens"
+		android:background="@color/bg"
+		android:contentDescription="@string/pack_icon"
+		android:cropToPadding="true"
+		android:scaleType="fitCenter" />
+
+	<TextView
+		android:id="@+id/packLabel"
+		android:layout_width="wrap_content"
+		android:layout_height="wrap_content"
+		android:ellipsize="end"
+		android:maxWidth="56dp"
+		android:singleLine="true"
+		android:textColor="@color/fg"
+		android:textSize="10sp" />
+</LinearLayout>

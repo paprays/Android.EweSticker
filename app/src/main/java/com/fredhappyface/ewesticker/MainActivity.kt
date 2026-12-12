@@ -236,9 +236,6 @@ class MainActivity : AppCompatActivity() {
 					toaster.toast(getString(R.string.imported_020, totalStickers))
 				}
 
-				val editor = sharedPreferences.edit()
-				editor.putInt("numStickersImported", totalStickers)
-				editor.apply()
 				refreshStickerDirPath()
 				button.isEnabled = true
 				button2.isEnabled = true

@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import androidx.documentfile.provider.DocumentFile
+import androidx.preference.PreferenceManager
 import com.elvishew.xlog.XLog
 import com.fredhappyface.ewesticker.R
 
@@ -34,18 +35,19 @@ private const val BUFFER_SIZE = 64 * 1024 // 64 KB
 class StickerImporter(
 	private val context: Context,
 	private val toaster: Toaster,
-	private val progressBar: LinearProgressIndicator,
+	private val progressBar: LinearProgressIndicator?, // null when importing in the background (ReloadReceiver)
 ) {
 	private val supportedMimes = Utils.getSupportedMimes()
 	private val packSizes: MutableMap<String, Int> = mutableMapOf()
 	private var detectedStickers = 0
 	private var totalStickers = 0
+	private val tmpDir = File(context.filesDir, "stickers.tmp")
 
 	private val mainHandler = Handler(Looper.getMainLooper())
 
 	private fun updateProgressBar(currentProgress: Int, totalStickers: Int) {
 		val progressPercentage = (currentProgress.toFloat() / totalStickers.toFloat()) * 100
-		progressBar.progress = progressPercentage.toInt()
+		progressBar?.progress = progressPercentage.toInt()
 	}
 
 	/**
@@ -56,11 +58,11 @@ class StickerImporter(
 	 * @param stickerDirPath a URI to the stickers directory to import into EweSticker
 	 */
 	suspend fun importStickers(stickerDirPath: String): Int {
-		XLog.i("Removing old stickers...")
-		File(context.filesDir, "stickers").deleteRecursively()
+		// Copy into stickers.tmp and swap at the end, so a failed/killed import keeps the old stickers
+		tmpDir.deleteRecursively()
 		withContext(Dispatchers.Main) {
-			progressBar.visibility = View.VISIBLE
-			progressBar.isIndeterminate = true
+			progressBar?.visibility = View.VISIBLE
+			progressBar?.isIndeterminate = true
 		}
 
 		XLog.i("Walking $stickerDirPath...")
@@ -71,7 +73,13 @@ class StickerImporter(
 		}
 
 		withContext(Dispatchers.Main) {
-			progressBar.isIndeterminate = false
+			progressBar?.isIndeterminate = false
+		}
+		if (leafNodes.isEmpty()) {
+			// unreadable/empty source folder: keep what the keyboard has
+			XLog.w("No files found in $stickerDirPath, keeping old stickers")
+			withContext(Dispatchers.Main) { progressBar?.visibility = View.GONE }
+			return 0
 		}
 
 		// Perform concurrent file copy operations
@@ -88,10 +96,18 @@ class StickerImporter(
 		}
 
 		withContext(Dispatchers.Main) {
-			progressBar.visibility = View.GONE
+			progressBar?.visibility = View.GONE
 		}
 
 		XLog.i("Copied $totalStickers / $detectedStickers")
+		val stickersDir = File(context.filesDir, "stickers")
+		stickersDir.deleteRecursively()
+		if (!tmpDir.renameTo(stickersDir)) XLog.e("Could not move $tmpDir to $stickersDir")
+		// importedAt tells an already-running keyboard to reload its packs (ImageKeyboard.onStartInputView)
+		PreferenceManager.getDefaultSharedPreferences(context).edit()
+			.putInt("numStickersImported", totalStickers)
+			.putLong("importedAt", System.currentTimeMillis())
+			.apply()
 
 		return totalStickers
 	}
@@ -105,6 +121,12 @@ class StickerImporter(
 	 */
 	private suspend fun importSticker(sticker: DocumentFile) {
 		val parentDir = sticker.parentFile?.name ?: "__default__"
+		val name = sticker.name ?: return
+		if (name.startsWith(".")) {
+			// pack metadata is copied as-is; other dot-files (.nomedia, .trashed-*) are skipped silently
+			if (name == ".cover" || name == ".name") copyToPack(sticker, parentDir, name)
+			return
+		}
 		val packSize = packSizes[parentDir] ?: 0
 		if (packSize > MAX_PACK_SIZE) {
 			XLog.w("Found more than $MAX_PACK_SIZE stickers in '$parentDir', notify user")
@@ -124,12 +146,16 @@ class StickerImporter(
 			return
 		}
 		packSizes[parentDir] = packSize + 1
+		if (copyToPack(sticker, parentDir, name)) totalStickers++
+	}
 
+	/** Copy [file] to filesDir/stickers/[pack]/[name]; true on success */
+	private suspend fun copyToPack(file: DocumentFile, pack: String, name: String): Boolean {
 		val contentResolver = context.contentResolver
 		try {
-			val inputStream = contentResolver.openInputStream(sticker.uri)
+			val inputStream = contentResolver.openInputStream(file.uri)
 			if (inputStream != null) {
-				val destSticker = File(context.filesDir, "stickers/$parentDir/${sticker.name}")
+				val destSticker = File(tmpDir, "$pack/$name")
 				destSticker.parentFile?.mkdirs()
 
 				withContext(Dispatchers.IO) {
@@ -142,12 +168,13 @@ class StickerImporter(
 				withContext(Dispatchers.IO) {
 					inputStream.close()
 				}
-				totalStickers++
+				return true
 			}
 		} catch (e: IOException) {
-			XLog.e("There was an IOException when copying '${parentDir}/${sticker.name}'!")
+			XLog.e("There was an IOException when copying '$pack/$name'!")
 			XLog.e(e)
 		}
+		return false
 	}
 
 	/**
@@ -174,7 +201,7 @@ class StickerImporter(
 						XLog.w("Found more than ${MAX_FILES + 1} stickers, so returning early")
 						return leafNodes
 					}
-				} else if (file.isDirectory) {
+				} else if (file.isDirectory && file.name?.startsWith(".") != true) {
 					stack.addLast(file)
 				}
 			}

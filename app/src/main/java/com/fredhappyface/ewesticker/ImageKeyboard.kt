@@ -97,6 +97,9 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	private var fullIconSize = 0
 	private var qwertyWidth = 0
 
+	// "importedAt" pref the loaded packs came from; a newer one means a background re-import happened
+	private var packsImportedAt = 0L
+
 	private lateinit var gestureDetector: GestureDetector
 
 	/**
@@ -209,6 +212,15 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	 *
 	 * @return Boolean false
 	 */
+	/** Pick up a re-import done while the keyboard was alive (app button or ReloadReceiver). */
+	override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+		super.onStartInputView(info, restarting)
+		if (this.sharedPreferences.getLong("importedAt", 0) != this.packsImportedAt) {
+			loadPacks()
+			createPackIcons()
+		}
+	}
+
 	override fun onEvaluateFullscreenMode(): Boolean {
 		return false
 	}
@@ -485,8 +497,9 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 	 * @param tag The pack name associated with the pack button.
 	 * @return The ImageButton representing the added pack button.
 	 */
-	private fun addPackButton(tag: String): ImageButton {
-		val packCard = layoutInflater.inflate(R.layout.sticker_card, this.packsList, false)
+	private fun addPackButton(tag: String, label: String): ImageButton {
+		val packCard = layoutInflater.inflate(R.layout.pack_card, this.packsList, false)
+		packCard.findViewById<TextView>(R.id.packLabel).text = label
 		val packButton = packCard.findViewById<ImageButton>(R.id.stickerButton)
 		packButton.tag = tag
 		packButton.setOnClickListener { switchPackLayout(it?.tag as String) }
@@ -496,6 +509,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 
 	/** Read the packs in internalDir into loadedPacks / allStickers */
 	private fun loadPacks() {
+		this.packsImportedAt = this.sharedPreferences.getLong("importedAt", 0)
 		this.loadedPacks = HashMap()
 		this.allStickers = listOf()
 		val packs =
@@ -518,7 +532,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		this.packsList.removeAllViewsInLayout()
 		// Back button
 		if (this.backupSharedPreferences.getBoolean("showBackButton", true)) {
-			val backButton = addPackButton("__back__")
+			val backButton = addPackButton("__back__", "返回")
 			backButton.load(getDrawable(R.drawable.arrow_back_circle))
 			backButton.setOnClickListener {
 				closeKeyboard()
@@ -527,7 +541,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 
 		// Search
 		if (this.backupSharedPreferences.getBoolean("showSearchButton", true)) {
-			val searchButton = addPackButton("__search__")
+			val searchButton = addPackButton("__search__", "搜索")
 			searchButton.load(getDrawable(R.drawable.search_circle))
 			searchButton.setOnClickListener {
 				searchView()
@@ -535,7 +549,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		}
 		// Recent
 		val recentPackName = "__recentSticker__"
-		val recentButton = addPackButton(recentPackName)
+		val recentButton = addPackButton(recentPackName, "最近")
 		recentButton.load(getDrawable(R.drawable.time))
 		recentButton.setOnClickListener { switchPackLayout(recentPackName) }
 		// Packs
@@ -546,7 +560,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 		}.toTypedArray()
 
 		for (sortedPackName in sortedPackNames) {
-			val packButton = addPackButton(sortedPackName)
+			val packButton = addPackButton(sortedPackName, this.loadedPacks[sortedPackName]?.label ?: sortedPackName)
 			packButton.load(this.loadedPacks[sortedPackName]?.thumbSticker)
 			packButton.setOnClickListener { switchPackLayout(sortedPackName) }
 		}
@@ -664,7 +678,7 @@ class ImageKeyboard : InputMethodService(), StickerClickListener {
 			val packs = (listOfNotNull(typedPack) + this.loadedPacks.keys.sorted() + "收藏" + listOfNotNull(StickerFiles.packName(lastQuery)))
 				.distinct().filter { p -> p != current }
 			for (p in packs) {
-				button(if (p in this.loadedPacks) p else "新建：$p") {
+				button(this.loadedPacks[p]?.label ?: "新建：$p") {
 					close()
 					putSticker(sticker, p, move = !online)
 					// the name was only typed to create the collection; don't leave it in the chat box
