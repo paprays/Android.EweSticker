@@ -4,6 +4,7 @@ import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -18,6 +19,7 @@ import com.fredhappyface.ewesticker.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -147,13 +149,57 @@ class StickerSender(
 	 */
 	private fun doTencentCommit(file: File): Boolean {
 		val ic = currentInputConnection ?: return false
-		val uri = FileProvider.getUriForFile(context, authority, file)
+		val sent = if (packageName == "com.tencent.mm") upscaledForWeChat(file) else file
+		val uri = FileProvider.getUriForFile(context, authority, sent)
 		context.grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
 		XLog.i("Sending ${file.name} to $packageName via com.sogou.inputmethod.exp.commit")
 		return ic.performPrivateCommand(
 			"com.sogou.inputmethod.exp.commit",
 			Bundle().apply { putParcelable("EXP_PATH_URI", uri) },
 		)
+	}
+
+	/**
+	 * WeChat shows a sticker at its own pixel size, so a 100px one is tiny on a high-dpi screen (QQ
+	 * scales stickers itself). Returns a copy of a small gif/png/jpeg scaled up to
+	 * GifScaler.MIN_SIDE, cached in __upscaled__, or [file] itself when no copy is needed or possible.
+	 * shortcut: runs on the main thread on first send, and the cache only empties on re-import;
+	 * move it to a coroutine / prune it if either ever shows.
+	 */
+	private fun upscaledForWeChat(file: File): File {
+		val type = Utils.getMimeType(file)
+		if (type != "image/gif" && type != "image/png" && type != "image/jpeg") return file
+		val name = "${file.absolutePath.hashCode()}_${file.length()}_${file.lastModified()}.${file.extension}"
+		val out = File(internalDir, "__upscaled__/$name")
+		if (out.exists()) return out
+		try {
+			val bytes = if (type == "image/gif") {
+				val gif = file.readBytes()
+				val (w, h) = GifScaler.size(gif)
+				val k = GifScaler.factor(w, h)
+				if (k == 1) return file
+				GifScaler.scale(gif, k)
+			} else {
+				val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+				BitmapFactory.decodeFile(file.path, bounds)
+				val k = GifScaler.factor(bounds.outWidth, bounds.outHeight)
+				if (k == 1) return file
+				val bmp = BitmapFactory.decodeFile(file.path) ?: return file
+				val big = Bitmap.createScaledBitmap(bmp, bmp.width * k, bmp.height * k, true)
+				val format = if (type == "image/png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+				ByteArrayOutputStream().also { big.compress(format, 95, it) }.toByteArray()
+			}
+			out.parentFile?.mkdirs()
+			// write then rename, so a half-written file is never cached and sent
+			val tmp = File(out.path + ".tmp")
+			tmp.writeBytes(bytes)
+			if (!tmp.renameTo(out)) return file
+			XLog.i("Upscaled ${file.name} for WeChat (${file.length()} -> ${out.length()} bytes)")
+			return out
+		} catch (e: Exception) {
+			XLog.e("Could not upscale ${file.name}, sending it as is", e)
+			return file
+		}
 	}
 
 	/**
